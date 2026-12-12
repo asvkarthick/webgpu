@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Week 7 · 3D: matrices, cameras, depth buffers and culling</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --bg:#0f1117; --fg:#e6e6e6; --mute:#9aa3b2; --acc:#4f8cff; --card:#181b24; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 980px; padding: 16px 20px 40px; background: var(--bg); color: var(--fg);
+       font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+header h1 { margin: 6px 0 4px; font-size: 1.5rem; }
+.back { color: var(--acc); text-decoration: none; font-size: .9rem; }
+.goals { color: var(--mute); margin: 0 0 12px; }
+nav#examples { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+nav button, #controls button { background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+       padding: 6px 12px; cursor: pointer; font: inherit; }
+nav button.active { background: var(--acc); border-color: var(--acc); color: #fff; }
+#desc { margin: 6px 0 8px; }
+#controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 8px; color: var(--mute); }
+#controls input[type=range] { vertical-align: middle; }
+canvas { display: block; width: 100%; max-width: 640px; aspect-ratio: 4 / 3; background: #000; border-radius: 6px; touch-action: none; }
+h3 { margin: 14px 0 4px; font-size: 1rem; color: var(--mute); }
+pre#log { background: var(--card); padding: 10px; border-radius: 6px; min-height: 60px; max-height: 360px; overflow: auto;
+          font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; }
+textarea { width: 100%; height: 260px; background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+           font: 12.5px/1.4 ui-monospace, Menlo, Consolas, monospace; padding: 8px; }
+</style>
+</head>
+<body data-status="loading">
+<header>
+  <a class="back" href="../WebGPU-Course-Guide.html#week7">&larr; Back to the course guide (Week 7)</a>
+  <h1>Week 7 · 3D: matrices, cameras, depth buffers and culling</h1>
+  <p class="goals">Build model, view and projection matrices, render a 3D cube with a depth buffer, understand depth testing and back-face culling, and drive an orbit camera over a field of instanced cubes.</p>
+</header>
+<nav id="examples"></nav>
+<p id="desc"></p>
+<div id="controls"></div>
+<canvas id="gfx" width="640" height="480"></canvas>
+<h3>Log</h3>
+<pre id="log"></pre>
+<script type="module">
+/*
+WEEK 7 - 3D: matrices, cameras, depth buffers and culling
+========================================================
+Learning goals
+  * Coordinate spaces: model -> world -> view -> clip -> NDC -> framebuffer.
+  * Column-major mat4x4f in WGSL and Float32Array in JS; WebGPU's z range is [0, 1].
+  * Depth textures ('depth24plus'), depthStencil state, depthCompare, depthWriteEnabled.
+  * primitive.cullMode and frontFace (winding order).
+  * Orbit camera with lookAt, mouse drag and wheel zoom; instanced model matrices.
+
+Run
+  python3 serve.py  ->  http://localhost:8000/code/007-3d-depth-camera.html
+*/
+// ===========================================================================
+// Common helpers (every weekly file is standalone, so each carries its own copy)
+// ===========================================================================
+const canvas = document.getElementById('gfx');
+const controls = document.getElementById('controls');
+const logEl = document.getElementById('log');
+
+/** Print to the on-page log panel and to the DevTools console. */
+function log(...args) {
+  const s = args.map(a => (typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a))).join(' ');
+  logEl.textContent += s + '\n';
+  console.log(s);
+}
+function fail(msg) {
+  log('ERROR: ' + msg);
+  document.body.dataset.status = 'error';
+}
+
+/**
+ * Step 1 of every WebGPU program:
+ *   navigator.gpu  ->  GPUAdapter (a physical GPU)  ->  GPUDevice (your logical connection)
+ */
+async function initWebGPU({ features = [] } = {}) {
+  if (!navigator.gpu) {
+    throw new Error('navigator.gpu is undefined. This browser/OS does not expose WebGPU, or the page ' +
+      'is not served from a secure context (use http://localhost, not file://). See the guide: "Setup".');
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw new Error('requestAdapter() returned null: no suitable GPU adapter was found.');
+  // Only ask for optional features the adapter really has (asking for a missing one would fail).
+  const requiredFeatures = features.filter(f => adapter.features.has(f));
+  const device = await adapter.requestDevice({ requiredFeatures });
+  device.lost.then(info => log(`Device lost (${info.reason}): ${info.message}`));
+  // Any validation error that is not caught by an error scope ends up here.
+  device.addEventListener('uncapturederror', e => fail('WebGPU: ' + e.error.message));
+  return { adapter, device };
+}
+
+/** Connect a <canvas> to the device. Returns the context and the texture format to render into. */
+function configureCanvas(device, cv = canvas, extra = {}) {
+  const context = cv.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat(); // 'bgra8unorm' or 'rgba8unorm'
+  context.configure({ device, format, alphaMode: 'opaque', ...extra });
+  return { context, format };
+}
+
+/** Create a GPUBuffer and fill it with a TypedArray in one step. */
+function createBufferWithData(device, data, usage, label) {
+  const buffer = device.createBuffer({ label, size: Math.ceil(data.byteLength / 4) * 4, usage: usage | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(buffer, 0, data);
+  return buffer;
+}
+
+/** Copy a GPU buffer into a mappable staging buffer and read it back to the CPU. */
+async function readBuffer(device, src, size = src.size) {
+  const staging = device.createBuffer({ label: 'staging', size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(src, 0, staging, 0, size);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = staging.getMappedRange().slice(0); // copy out before unmap
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+// ---------------- animation loop & UI helpers ----------------
+let stopCurrent = null;
+function animate(frame) {
+  let running = true, id = 0;
+  const t0 = performance.now();
+  const loop = now => {
+    if (!running) return;
+    frame((now - t0) / 1000);
+    id = requestAnimationFrame(loop);
+  };
+  id = requestAnimationFrame(loop);
+  stopCurrent = () => { running = false; cancelAnimationFrame(id); };
+}
+function addSlider(label, min, max, step, value, onInput = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <input type="range" min="${min}" max="${max}" step="${step}" value="${value}"> <output>${value}</output>`;
+  const input = wrap.querySelector('input'), out = wrap.querySelector('output');
+  input.oninput = () => { out.textContent = input.value; onInput(+input.value); };
+  controls.appendChild(wrap);
+  return { get value() { return +input.value; } };
+}
+function addSelect(label, options, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <select>${options.map(o => `<option>${o}</option>`).join('')}</select>`;
+  const sel = wrap.querySelector('select');
+  sel.onchange = () => onChange(sel.value);
+  controls.appendChild(wrap);
+  return { get value() { return sel.value; } };
+}
+function addCheckbox(label, checked, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''}> ${label}`;
+  const cb = wrap.querySelector('input');
+  cb.onchange = () => onChange(cb.checked);
+  controls.appendChild(wrap);
+  return { get value() { return cb.checked; } };
+}
+function addButton(label, onClick) {
+  const b = document.createElement('button');
+  b.textContent = label; b.onclick = onClick;
+  controls.appendChild(b);
+  return b;
+}
+
+/** Builds the example tabs; ?ex=N in the URL selects an example directly. */
+async function startCourse(examples, initOptions) {
+  let gpu;
+  try { gpu = await initWebGPU(initOptions); }
+  catch (e) { fail(e.message); return; }
+  const nav = document.getElementById('examples');
+  const run = async i => {
+    if (stopCurrent) stopCurrent();
+    stopCurrent = null;
+    controls.innerHTML = '';
+    logEl.textContent = '';
+    canvas.style.display = '';
+    canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onwheel = null;
+    nav.querySelectorAll('button').forEach((b, j) => b.classList.toggle('active', i === j));
+    document.getElementById('desc').textContent = examples[i].desc;
+    document.body.dataset.status = 'running';
+    history.replaceState(null, '', '?ex=' + i);
+    try {
+      await examples[i].run(gpu);
+      await gpu.device.queue.onSubmittedWorkDone();
+      if (document.body.dataset.status === 'running') document.body.dataset.status = 'ok';
+    } catch (e) { fail(e.stack || e.message); }
+  };
+  examples.forEach((ex, i) => {
+    const b = document.createElement('button');
+    b.textContent = ex.name; b.onclick = () => run(i);
+    nav.appendChild(b);
+  });
+  const q = new URLSearchParams(location.search).get('ex');
+  await run(q ? Math.min(+q, examples.length - 1) : 0);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tiny column-major 4x4 matrix library (same memory layout WGSL's mat4x4f uses)
+// Element (row r, column c) lives at index c*4 + r.
+// ---------------------------------------------------------------------------
+const mat4 = {
+  identity() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); },
+  multiply(a, b) {                       // returns a * b
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++)
+      for (let r = 0; r < 4; r++) {
+        let s = 0;
+        for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+        o[c * 4 + r] = s;
+      }
+    return o;
+  },
+  // WebGPU clip space: x,y in [-1,1], z in [0,1]  (OpenGL uses z in [-1,1]!)
+  perspective(fovY, aspect, near, far) {
+    const f = 1 / Math.tan(fovY / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,far * nf,-1, 0,0,far * near * nf,0]);
+  },
+  lookAt(eye, target, up) {
+    const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+    const norm = v => { const l = Math.hypot(...v) || 1; return v.map(x => x / l); };
+    const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    const z = norm(sub(eye, target)), x = norm(cross(up, z)), y = cross(z, x);
+    return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+                             -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+  },
+  translation(x, y, z) { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]); },
+  scaling(x, y, z) { return new Float32Array([x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]); },
+  rotationX(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]); },
+  rotationY(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]); },
+  rotationZ(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]); },
+  chain(...ms) { return ms.reduce((acc, m) => mat4.multiply(acc, m)); },
+};
+
+
+const CLEAR = { r: 0.08, g: 0.09, b: 0.12, a: 1 };
+
+// Cube: 6 faces x 2 triangles x 3 vertices = 36 vertices, [x,y,z, r,g,b], counter-clockwise from outside.
+function cubeVertices() {
+  const faces = [
+    { n: [ 1, 0, 0], u: [0, 0, -1], v: [0, 1, 0], c: [0.95, 0.35, 0.30] },
+    { n: [-1, 0, 0], u: [0, 0,  1], v: [0, 1, 0], c: [0.30, 0.80, 0.90] },
+    { n: [0,  1, 0], u: [1, 0,  0], v: [0, 0, -1], c: [0.40, 0.90, 0.40] },
+    { n: [0, -1, 0], u: [1, 0,  0], v: [0, 0,  1], c: [0.90, 0.40, 0.90] },
+    { n: [0, 0,  1], u: [1, 0,  0], v: [0, 1, 0], c: [0.35, 0.50, 0.95] },
+    { n: [0, 0, -1], u: [-1, 0, 0], v: [0, 1, 0], c: [0.95, 0.85, 0.30] },
+  ];
+  const out = [];
+  for (const f of faces) {
+    const corner = (a, b) => [0, 1, 2].map(i => f.n[i] + a * f.u[i] + b * f.v[i]);
+    const q = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
+    for (const k of [0, 1, 2, 0, 2, 3]) out.push(...q[k], ...f.c);
+  }
+  return new Float32Array(out);
+}
+
+const CUBE_WGSL = /* wgsl */`
+struct Uniforms { mvp : mat4x4f };
+@group(0) @binding(0) var<uniform> uni : Uniforms;
+struct VSOut { @builtin(position) pos : vec4f, @location(0) color : vec3f };
+@vertex
+fn vs_main(@location(0) position : vec3f, @location(1) color : vec3f) -> VSOut {
+  var o : VSOut;
+  o.pos = uni.mvp * vec4f(position, 1.0);     // matrix * column vector
+  o.color = color;
+  return o;
+}
+@fragment
+fn fs_main(in : VSOut) -> @location(0) vec4f { return vec4f(in.color, 1.0); }`;
+
+const VERTEX_LAYOUT = [{ arrayStride: 24, attributes: [
+  { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }];
+
+function makeDepthTexture(device) {
+  return device.createTexture({ size: [canvas.width, canvas.height], format: 'depth24plus',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT });
+}
+
+// ---------------------------------------------------------------------------
+// Example A: a spinning cube = model * view * projection + depth buffer
+// ---------------------------------------------------------------------------
+async function exCube({ device }) {
+  const { context, format } = configureCanvas(device);
+  const module = device.createShaderModule({ code: CUBE_WGSL });
+  const pipeline = device.createRenderPipeline({ layout: 'auto',
+    vertex: { module, entryPoint: 'vs_main', buffers: VERTEX_LAYOUT },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format }] },
+    primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const vbuf = createBufferWithData(device, cubeVertices(), GPUBufferUsage.VERTEX);
+  const ubuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+  const depth = makeDepthTexture(device);
+  const fov = addSlider('Field of view (deg)', 20, 120, 1, 60);
+  animate(t => {
+    const proj = mat4.perspective(fov.value * Math.PI / 180, canvas.width / canvas.height, 0.1, 100);
+    const view = mat4.lookAt([0, 1.5, 5], [0, 0, 0], [0, 1, 0]);
+    const model = mat4.chain(mat4.rotationY(t), mat4.rotationX(t * 0.6));
+    const mvp = mat4.chain(proj, view, model);        // applied right-to-left: model first
+    device.queue.writeBuffer(ubuf, 0, mvp);
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: context.getCurrentTexture().createView(), clearValue: CLEAR, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.setVertexBuffer(0, vbuf);
+    pass.draw(36);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  });
+  log('MVP = projection * view * model, uploaded as 16 floats (column-major).');
+  log('Depth buffer: depth24plus, cleared to 1.0 (far); depthCompare "less" keeps the nearest surface.');
+}
+
+// ---------------------------------------------------------------------------
+// Example B: what goes wrong without depth testing / with different cull modes
+// ---------------------------------------------------------------------------
+async function exDepthCull({ device }) {
+  const { context, format } = configureCanvas(device);
+  const module = device.createShaderModule({ code: CUBE_WGSL });
+  // An explicit layout lets ONE bind group work with every pipeline variant below
+  // (bind groups made from an 'auto' layout only work with the pipeline that produced it).
+  const bgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: {} }] });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+  const makePipeline = (depthOn, cullMode) => device.createRenderPipeline({ layout,
+    vertex: { module, entryPoint: 'vs_main', buffers: VERTEX_LAYOUT },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format }] },
+    primitive: { cullMode },
+    // Every pipeline used in a pass with a depth attachment must declare the same depth format.
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: depthOn, depthCompare: depthOn ? 'less' : 'always' },
+  });
+  const cache = {};
+  const get = (d, c) => (cache[d + c] ??= makePipeline(d, c));
+  const vbuf = createBufferWithData(device, cubeVertices(), GPUBufferUsage.VERTEX);
+  const ubuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const group = device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+  const depth = makeDepthTexture(device);
+  const cull = addSelect('cullMode (both halves)', ['none', 'back', 'front']);
+  animate(t => {
+    const proj = mat4.perspective(Math.PI / 3, (canvas.width / 2) / canvas.height, 0.1, 100);
+    const view = mat4.lookAt([0, 1.5, 5], [0, 0, 0], [0, 1, 0]);
+    device.queue.writeBuffer(ubuf, 0, mat4.chain(proj, view, mat4.rotationY(t * 0.8), mat4.rotationX(t * 0.5)));
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: context.getCurrentTexture().createView(), clearValue: CLEAR, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+    });
+    pass.setVertexBuffer(0, vbuf);
+    pass.setBindGroup(0, group);
+    [false, true].forEach((depthOn, i) => {
+      pass.setPipeline(get(depthOn, cull.value));
+      pass.setViewport(i * canvas.width / 2, 0, canvas.width / 2, canvas.height, 0, 1);
+      pass.draw(36);
+    });
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  });
+  log('Left: depthCompare "always" (no depth test) -> faces drawn later overwrite nearer ones.');
+  log('Right: depthCompare "less" -> correct. Try cullMode "back"/"front" on the left half too.');
+}
+
+// ---------------------------------------------------------------------------
+// Example C: orbit camera over a field of instanced cubes
+// ---------------------------------------------------------------------------
+const FIELD_WGSL = /* wgsl */`
+struct Camera { viewProj : mat4x4f, time : f32 };
+@group(0) @binding(0) var<uniform> cam : Camera;
+@group(0) @binding(1) var<storage, read> models : array<mat4x4f>;
+struct VSOut { @builtin(position) pos : vec4f, @location(0) color : vec3f };
+@vertex
+fn vs_main(@location(0) position : vec3f, @location(1) color : vec3f,
+           @builtin(instance_index) ii : u32) -> VSOut {
+  let world = models[ii] * vec4f(position, 1.0);
+  let bob = 0.3 * sin(cam.time * 2.0 + world.x * 0.7 + world.z * 0.5);
+  var o : VSOut;
+  o.pos = cam.viewProj * (world + vec4f(0.0, bob, 0.0, 0.0));
+  o.color = color * (0.6 + 0.4 * fract(f32(ii) * 0.618));
+  return o;
+}
+@fragment
+fn fs_main(in : VSOut) -> @location(0) vec4f { return vec4f(in.color, 1.0); }`;
+
+async function exOrbit({ device }) {
+  const { context, format } = configureCanvas(device);
+  const module = device.createShaderModule({ code: FIELD_WGSL });
+  const pipeline = device.createRenderPipeline({ layout: 'auto',
+    vertex: { module, entryPoint: 'vs_main', buffers: VERTEX_LAYOUT },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format }] },
+    primitive: { cullMode: 'back' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+  const N = 21, models = new Float32Array(N * N * 16);
+  for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) {
+    const h = 0.3 + 0.7 * Math.random();
+    models.set(mat4.chain(mat4.translation((x - (N - 1) / 2) * 1.6, h * 0.5, (z - (N - 1) / 2) * 1.6),
+      mat4.scaling(0.5, h, 0.5)), (z * N + x) * 16);
+  }
+  const vbuf = createBufferWithData(device, cubeVertices(), GPUBufferUsage.VERTEX);
+  const modelBuf = createBufferWithData(device, models, GPUBufferUsage.STORAGE);
+  const camBuf = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: camBuf } }, { binding: 1, resource: { buffer: modelBuf } }] });
+  const depth = makeDepthTexture(device);
+  // orbit camera state (spherical coordinates around the origin)
+  let yaw = 0.6, pitch = 0.5, dist = 28, dragging = false, lx = 0, ly = 0, autoSpin = true;
+  canvas.onpointerdown = e => { dragging = true; autoSpin = false; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); };
+  canvas.onpointerup = () => { dragging = false; };
+  canvas.onpointermove = e => {
+    if (!dragging) return;
+    yaw -= (e.clientX - lx) * 0.01; pitch = Math.min(1.5, Math.max(-0.2, pitch + (e.clientY - ly) * 0.01));
+    lx = e.clientX; ly = e.clientY;
+  };
+  canvas.onwheel = e => { e.preventDefault(); dist = Math.min(80, Math.max(5, dist * Math.exp(e.deltaY * 0.001))); };
+  animate(t => {
+    if (autoSpin) yaw += 0.003;
+    const eye = [dist * Math.cos(pitch) * Math.sin(yaw), dist * Math.sin(pitch), dist * Math.cos(pitch) * Math.cos(yaw)];
+    const viewProj = mat4.multiply(mat4.perspective(Math.PI / 4, canvas.width / canvas.height, 0.5, 200),
+      mat4.lookAt(eye, [0, 0, 0], [0, 1, 0]));
+    device.queue.writeBuffer(camBuf, 0, viewProj);
+    device.queue.writeBuffer(camBuf, 64, new Float32Array([t]));
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: context.getCurrentTexture().createView(), clearValue: CLEAR, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.setVertexBuffer(0, vbuf);
+    pass.draw(36, N * N);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  });
+  log(`${N * N} cubes in one instanced draw. Drag to orbit, mouse wheel to zoom.`);
+  log('Each instance reads its model matrix from a storage buffer: models[instance_index].');
+}
+
+startCourse([
+  { name: 'A · Spinning cube', desc: 'Model-view-projection matrices and a depth buffer.', run: exCube },
+  { name: 'B · Depth test & culling', desc: 'Left without depth testing, right with it. Switch cull modes.', run: exDepthCull },
+  { name: 'C · Orbit camera', desc: '441 instanced cubes; drag to orbit, wheel to zoom.', run: exOrbit },
+]);
+
+</script>
+</body>
+</html>
