@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Week 5 · WGSL in depth: a fragment-shader playground</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --bg:#0f1117; --fg:#e6e6e6; --mute:#9aa3b2; --acc:#4f8cff; --card:#181b24; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 980px; padding: 16px 20px 40px; background: var(--bg); color: var(--fg);
+       font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+header h1 { margin: 6px 0 4px; font-size: 1.5rem; }
+.back { color: var(--acc); text-decoration: none; font-size: .9rem; }
+.goals { color: var(--mute); margin: 0 0 12px; }
+nav#examples { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+nav button, #controls button { background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+       padding: 6px 12px; cursor: pointer; font: inherit; }
+nav button.active { background: var(--acc); border-color: var(--acc); color: #fff; }
+#desc { margin: 6px 0 8px; }
+#controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 8px; color: var(--mute); }
+#controls input[type=range] { vertical-align: middle; }
+canvas { display: block; width: 100%; max-width: 640px; aspect-ratio: 4 / 3; background: #000; border-radius: 6px; touch-action: none; }
+h3 { margin: 14px 0 4px; font-size: 1rem; color: var(--mute); }
+pre#log { background: var(--card); padding: 10px; border-radius: 6px; min-height: 60px; max-height: 360px; overflow: auto;
+          font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; }
+textarea { width: 100%; height: 260px; background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+           font: 12.5px/1.4 ui-monospace, Menlo, Consolas, monospace; padding: 8px; }
+</style>
+</head>
+<body data-status="loading">
+<header>
+  <a class="back" href="../WebGPU-Course-Guide.html#week5">&larr; Back to the course guide (Week 5)</a>
+  <h1>Week 5 · WGSL in depth: a fragment-shader playground</h1>
+  <p class="goals">Learn the WGSL language (types, vectors, swizzles, structs, functions, loops, built-in functions) by writing full-screen fragment shaders: gradients, signed distance fields, a Mandelbrot zoomer and a live shader editor.</p>
+</header>
+<nav id="examples"></nav>
+<p id="desc"></p>
+<div id="controls"></div>
+<textarea id="editor" spellcheck="false" style="display:none"></textarea>
+<canvas id="gfx" width="640" height="480"></canvas>
+<h3>Log</h3>
+<pre id="log"></pre>
+<script type="module">
+/*
+WEEK 5 - WGSL in depth: a fragment-shader playground
+====================================================
+Learning goals
+  * WGSL scalar/vector/matrix types (f32, i32, u32, bool, vec2f.., mat4x4f), swizzles (v.xy, v.rgb).
+  * let vs var vs const vs override; functions; loops; select(); built-ins (mix, smoothstep, length, fract ...).
+  * The full-screen triangle trick and @builtin(position) in the fragment stage.
+  * A uniform struct with resolution, time and mouse (Shadertoy-style).
+  * Pipeline-overridable constants (override) set from JavaScript.
+  * Reading compiler diagnostics with getCompilationInfo() and createRenderPipelineAsync errors.
+
+Run
+  python3 serve.py  ->  http://localhost:8000/code/005-wgsl-shader-playground.html
+*/
+// ===========================================================================
+// Common helpers (every weekly file is standalone, so each carries its own copy)
+// ===========================================================================
+const canvas = document.getElementById('gfx');
+const controls = document.getElementById('controls');
+const logEl = document.getElementById('log');
+
+/** Print to the on-page log panel and to the DevTools console. */
+function log(...args) {
+  const s = args.map(a => (typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a))).join(' ');
+  logEl.textContent += s + '\n';
+  console.log(s);
+}
+function fail(msg) {
+  log('ERROR: ' + msg);
+  document.body.dataset.status = 'error';
+}
+
+/**
+ * Step 1 of every WebGPU program:
+ *   navigator.gpu  ->  GPUAdapter (a physical GPU)  ->  GPUDevice (your logical connection)
+ */
+async function initWebGPU({ features = [] } = {}) {
+  if (!navigator.gpu) {
+    throw new Error('navigator.gpu is undefined. This browser/OS does not expose WebGPU, or the page ' +
+      'is not served from a secure context (use http://localhost, not file://). See the guide: "Setup".');
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw new Error('requestAdapter() returned null: no suitable GPU adapter was found.');
+  // Only ask for optional features the adapter really has (asking for a missing one would fail).
+  const requiredFeatures = features.filter(f => adapter.features.has(f));
+  const device = await adapter.requestDevice({ requiredFeatures });
+  device.lost.then(info => log(`Device lost (${info.reason}): ${info.message}`));
+  // Any validation error that is not caught by an error scope ends up here.
+  device.addEventListener('uncapturederror', e => fail('WebGPU: ' + e.error.message));
+  return { adapter, device };
+}
+
+/** Connect a <canvas> to the device. Returns the context and the texture format to render into. */
+function configureCanvas(device, cv = canvas, extra = {}) {
+  const context = cv.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat(); // 'bgra8unorm' or 'rgba8unorm'
+  context.configure({ device, format, alphaMode: 'opaque', ...extra });
+  return { context, format };
+}
+
+/** Create a GPUBuffer and fill it with a TypedArray in one step. */
+function createBufferWithData(device, data, usage, label) {
+  const buffer = device.createBuffer({ label, size: Math.ceil(data.byteLength / 4) * 4, usage: usage | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(buffer, 0, data);
+  return buffer;
+}
+
+/** Copy a GPU buffer into a mappable staging buffer and read it back to the CPU. */
+async function readBuffer(device, src, size = src.size) {
+  const staging = device.createBuffer({ label: 'staging', size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(src, 0, staging, 0, size);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = staging.getMappedRange().slice(0); // copy out before unmap
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+// ---------------- animation loop & UI helpers ----------------
+let stopCurrent = null;
+function animate(frame) {
+  let running = true, id = 0;
+  const t0 = performance.now();
+  const loop = now => {
+    if (!running) return;
+    frame((now - t0) / 1000);
+    id = requestAnimationFrame(loop);
+  };
+  id = requestAnimationFrame(loop);
+  stopCurrent = () => { running = false; cancelAnimationFrame(id); };
+}
+function addSlider(label, min, max, step, value, onInput = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <input type="range" min="${min}" max="${max}" step="${step}" value="${value}"> <output>${value}</output>`;
+  const input = wrap.querySelector('input'), out = wrap.querySelector('output');
+  input.oninput = () => { out.textContent = input.value; onInput(+input.value); };
+  controls.appendChild(wrap);
+  return { get value() { return +input.value; } };
+}
+function addSelect(label, options, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <select>${options.map(o => `<option>${o}</option>`).join('')}</select>`;
+  const sel = wrap.querySelector('select');
+  sel.onchange = () => onChange(sel.value);
+  controls.appendChild(wrap);
+  return { get value() { return sel.value; } };
+}
+function addCheckbox(label, checked, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''}> ${label}`;
+  const cb = wrap.querySelector('input');
+  cb.onchange = () => onChange(cb.checked);
+  controls.appendChild(wrap);
+  return { get value() { return cb.checked; } };
+}
+function addButton(label, onClick) {
+  const b = document.createElement('button');
+  b.textContent = label; b.onclick = onClick;
+  controls.appendChild(b);
+  return b;
+}
+
+/** Builds the example tabs; ?ex=N in the URL selects an example directly. */
+async function startCourse(examples, initOptions) {
+  let gpu;
+  try { gpu = await initWebGPU(initOptions); }
+  catch (e) { fail(e.message); return; }
+  const nav = document.getElementById('examples');
+  const run = async i => {
+    if (stopCurrent) stopCurrent();
+    stopCurrent = null;
+    controls.innerHTML = '';
+    logEl.textContent = '';
+    canvas.style.display = '';
+    canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onwheel = null;
+    nav.querySelectorAll('button').forEach((b, j) => b.classList.toggle('active', i === j));
+    document.getElementById('desc').textContent = examples[i].desc;
+    document.body.dataset.status = 'running';
+    history.replaceState(null, '', '?ex=' + i);
+    try {
+      await examples[i].run(gpu);
+      await gpu.device.queue.onSubmittedWorkDone();
+      if (document.body.dataset.status === 'running') document.body.dataset.status = 'ok';
+    } catch (e) { fail(e.stack || e.message); }
+  };
+  examples.forEach((ex, i) => {
+    const b = document.createElement('button');
+    b.textContent = ex.name; b.onclick = () => run(i);
+    nav.appendChild(b);
+  });
+  const q = new URLSearchParams(location.search).get('ex');
+  await run(q ? Math.min(+q, examples.length - 1) : 0);
+}
+
+
+// Shared prelude: a full-screen triangle + the uniforms every effect receives.
+const PRELUDE = /* wgsl */`
+struct U {
+  resolution : vec2f,   // canvas size in pixels
+  mouse      : vec2f,   // mouse in pixels (origin top-left)
+  time       : f32,     // seconds
+  zoom       : f32,
+  _pad       : vec2f,
+};
+@group(0) @binding(0) var<uniform> u : U;
+
+// One triangle that covers the whole screen (cheaper than a 2-triangle quad).
+@vertex
+fn vs_main(@builtin(vertex_index) vi : u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -3.0), vec2f(3.0, 1.0), vec2f(-1.0, 1.0));
+  return vec4f(p[vi], 0.0, 1.0);
+}
+`;
+
+const EFFECTS = {
+  gradient: /* wgsl */`
+// Coordinates, vectors and swizzles.
+@fragment
+fn fs_main(@builtin(position) frag : vec4f) -> @location(0) vec4f {
+  let uv = frag.xy / u.resolution;                  // 0..1, origin top-left
+  let wave = 0.5 + 0.5 * sin(10.0 * uv.x + u.time * 2.0);
+  var col = vec3f(uv, 0.5 + 0.5 * sin(u.time));     // vec3f(vec2f, f32) constructor
+  col = mix(col, col.bgr, wave);                     // swizzle: reorder channels
+  let d = distance(frag.xy, u.mouse);
+  col += vec3f(1.0) * smoothstep(60.0, 0.0, d);     // glow around the mouse
+  return vec4f(col, 1.0);
+}`,
+  sdf: /* wgsl */`
+// Signed distance fields: d < 0 inside, d > 0 outside.
+fn sdCircle(p : vec2f, r : f32) -> f32 { return length(p) - r; }
+fn sdBox(p : vec2f, b : vec2f) -> f32 {
+  let d = abs(p) - b;
+  return length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0);
+}
+fn smin(a : f32, b : f32, k : f32) -> f32 {           // smooth union
+  let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+  return mix(b, a, h) - k * h * (1.0 - h);
+}
+fn rot(a : f32) -> mat2x2f { return mat2x2f(cos(a), sin(a), -sin(a), cos(a)); }
+
+@fragment
+fn fs_main(@builtin(position) frag : vec4f) -> @location(0) vec4f {
+  // centred coordinates, y up, aspect corrected: p.y in [-1, 1]
+  var p = (2.0 * frag.xy - u.resolution) / u.resolution.y;
+  p.y = -p.y;
+  let m = (2.0 * u.mouse - u.resolution) / u.resolution.y * vec2f(1.0, -1.0);
+  let c = sdCircle(p - m, 0.25);
+  let b = sdBox(rot(u.time) * (p - vec2f(-0.4, 0.0)), vec2f(0.3, 0.15));
+  let d = smin(c, b, 0.25);
+  var col = select(vec3f(0.9, 0.6, 0.3), vec3f(0.35, 0.65, 0.95), d > 0.0);   // select(f, t, cond)
+  col *= 1.0 - exp(-6.0 * abs(d));                   // darken near the edge
+  col *= 0.8 + 0.2 * cos(120.0 * d);                 // distance "contour lines"
+  col = mix(col, vec3f(1.0), 1.0 - smoothstep(0.0, 0.01, abs(d)));
+  return vec4f(col, 1.0);
+}`,
+  mandelbrot: /* wgsl */`
+// Loops, override constants and complex arithmetic with vec2f.
+override MAX_ITER : u32 = 200u;          // can be changed from JS when the pipeline is created
+
+fn palette(t : f32) -> vec3f {
+  return 0.5 + 0.5 * cos(6.28318 * (vec3f(1.0, 1.0, 1.0) * t + vec3f(0.0, 0.10, 0.20)));
+}
+@fragment
+fn fs_main(@builtin(position) frag : vec4f) -> @location(0) vec4f {
+  let center = vec2f(-0.743643887, 0.131825904);         // a famous spot near the "seahorse valley"
+  let p = (2.0 * frag.xy - u.resolution) / u.resolution.y;
+  let c = center + vec2f(p.x, -p.y) * 1.5 / u.zoom;
+  var z = vec2f(0.0);
+  var i : u32 = 0u;
+  loop {
+    if (i >= MAX_ITER || dot(z, z) > 256.0) { break; }
+    z = vec2f(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;   // z = z^2 + c
+    i++;
+  }
+  if (i == MAX_ITER) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  // smooth iteration count removes colour banding
+  let sm = f32(i) - log2(log2(dot(z, z))) + 4.0;
+  return vec4f(palette(sm * 0.02 + u.time * 0.05), 1.0);
+}`,
+};
+
+async function makeEffect(device, format, code, constants = {}) {
+  const module = device.createShaderModule({ code: PRELUDE + code });
+  const info = await module.getCompilationInfo();
+  const errors = info.messages.filter(m => m.type === 'error');
+  if (errors.length) throw new Error(errors.map(m => `line ${m.lineNum - PRELUDE.split('\n').length + 1}:${m.linePos} ${m.message}`).join('\n'));
+  // createRenderPipelineAsync rejects (instead of producing an invalid object) on failure.
+  return device.createRenderPipelineAsync({ layout: 'auto',
+    vertex: { module, entryPoint: 'vs_main' },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format }], constants } });
+}
+
+function runEffect(device, context, getPipeline, zoomFn = () => 1) {
+  const ubuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const mouse = [canvas.width / 2, canvas.height / 2];
+  canvas.onpointermove = e => {
+    const r = canvas.getBoundingClientRect();
+    mouse[0] = (e.clientX - r.left) * canvas.width / r.width;
+    mouse[1] = (e.clientY - r.top) * canvas.height / r.height;
+  };
+  let lastPipeline = null, group = null;
+  animate(t => {
+    const pipeline = getPipeline();
+    if (!pipeline) return;
+    if (pipeline !== lastPipeline) {        // each pipeline has its own 'auto' layout -> new bind group
+      group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+      lastPipeline = pipeline;
+    }
+    device.queue.writeBuffer(ubuf, 0, new Float32Array([canvas.width, canvas.height, mouse[0], mouse[1], t, zoomFn(t), 0, 0]));
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(),
+      loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  });
+}
+
+async function exGradient({ device }) {
+  const { context, format } = configureCanvas(device);
+  const p = await makeEffect(device, format, EFFECTS.gradient);
+  runEffect(device, context, () => p);
+  log('Move the mouse over the canvas. Shader source:\n' + EFFECTS.gradient);
+}
+async function exSdf({ device }) {
+  const { context, format } = configureCanvas(device);
+  const p = await makeEffect(device, format, EFFECTS.sdf);
+  runEffect(device, context, () => p);
+  log('The circle follows the mouse and smoothly merges with the rotating box.\n' + EFFECTS.sdf);
+}
+async function exMandelbrot({ device }) {
+  const { context, format } = configureCanvas(device);
+  let pipeline = await makeEffect(device, format, EFFECTS.mandelbrot, { MAX_ITER: 200 });
+  addSlider('MAX_ITER (override constant)', 50, 1000, 50, 200, async v => {
+    pipeline = await makeEffect(device, format, EFFECTS.mandelbrot, { MAX_ITER: v });   // same WGSL, new constant
+  });
+  const zoomSpeed = addSlider('Zoom speed', 0, 1, 0.05, 0.35);
+  let zoom = 1, prev = 0;
+  runEffect(device, context, () => pipeline, t => { zoom *= Math.exp((t - prev) * zoomSpeed.value); prev = t; if (zoom > 2e4) zoom = 1; return zoom; });
+  log('f32 precision runs out around zoom ~1e4-1e5: that is where the image gets blocky.');
+}
+
+// Live editor: edit the fragment shader and press Compile (or Ctrl+Enter).
+async function exEditor({ device }) {
+  const { context, format } = configureCanvas(device);
+  const editor = document.getElementById('editor');
+  editor.style.display = 'block';
+  if (!editor.value) editor.value = EFFECTS.sdf.trim();
+  let pipeline = null;
+  const compile = async () => {
+    logEl.textContent = '';
+    try {
+      pipeline = await makeEffect(device, format, editor.value);
+      log('Compiled OK. Uniforms available: u.resolution, u.mouse, u.time, u.zoom');
+    } catch (e) { log('Compile error (previous shader keeps running):\n' + e.message); }
+  };
+  addButton('Compile (Ctrl+Enter)', compile);
+  addButton('Load: gradient', () => { editor.value = EFFECTS.gradient.trim(); compile(); });
+  addButton('Load: SDF', () => { editor.value = EFFECTS.sdf.trim(); compile(); });
+  addButton('Insert an error', () => { editor.value = editor.value.replace('return vec4f(', 'return vec3f('); compile(); });
+  editor.onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); compile(); } };
+  await compile();
+  runEffect(device, context, () => pipeline);
+}
+
+startCourse([
+  { name: 'A · Gradient & swizzles', desc: 'uv coordinates, vector constructors, swizzles and a glow around the mouse.', run: exGradient },
+  { name: 'B · Signed distance fields', desc: 'Functions, matrices and smooth blending of shapes defined by distance.', run: exSdf },
+  { name: 'C · Mandelbrot zoom', desc: 'Loops, override constants and the limits of f32 precision.', run: exMandelbrot },
+  { name: 'D · Live shader editor', desc: 'Edit WGSL and recompile; compiler messages are shown in the log.', run: exEditor },
+]);
+// hide the editor when another example is selected
+document.getElementById('examples').addEventListener('click', e => {
+  if (e.target.tagName === 'BUTTON' && !e.target.textContent.startsWith('D')) document.getElementById('editor').style.display = 'none';
+});
+
+</script>
+</body>
+</html>
