@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Week 1 · Hello WebGPU: adapters, devices and your first clear</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --bg:#0f1117; --fg:#e6e6e6; --mute:#9aa3b2; --acc:#4f8cff; --card:#181b24; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 980px; padding: 16px 20px 40px; background: var(--bg); color: var(--fg);
+       font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+header h1 { margin: 6px 0 4px; font-size: 1.5rem; }
+.back { color: var(--acc); text-decoration: none; font-size: .9rem; }
+.goals { color: var(--mute); margin: 0 0 12px; }
+nav#examples { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+nav button, #controls button { background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+       padding: 6px 12px; cursor: pointer; font: inherit; }
+nav button.active { background: var(--acc); border-color: var(--acc); color: #fff; }
+#desc { margin: 6px 0 8px; }
+#controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 8px; color: var(--mute); }
+#controls input[type=range] { vertical-align: middle; }
+canvas { display: block; width: 100%; max-width: 640px; aspect-ratio: 4 / 3; background: #000; border-radius: 6px; touch-action: none; }
+h3 { margin: 14px 0 4px; font-size: 1rem; color: var(--mute); }
+pre#log { background: var(--card); padding: 10px; border-radius: 6px; min-height: 60px; max-height: 360px; overflow: auto;
+          font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; }
+textarea { width: 100%; height: 260px; background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+           font: 12.5px/1.4 ui-monospace, Menlo, Consolas, monospace; padding: 8px; }
+</style>
+</head>
+<body data-status="loading">
+<header>
+  <a class="back" href="../WebGPU-Course-Guide.html#week1">&larr; Back to the course guide (Week 1)</a>
+  <h1>Week 1 · Hello WebGPU: adapters, devices and your first clear</h1>
+  <p class="goals">Detect WebGPU, request an adapter and a device, inspect features and limits, configure a canvas, and clear it with a render pass.</p>
+</header>
+<nav id="examples"></nav>
+<p id="desc"></p>
+<div id="controls"></div>
+<canvas id="gfx" width="640" height="480"></canvas>
+<h3>Log</h3>
+<pre id="log"></pre>
+<script type="module">
+/*
+WEEK 1 - Hello WebGPU
+=====================
+Learning goals
+  * Know where WebGPU sits: JavaScript -> WebGPU API -> browser (Dawn / wgpu / WebKit) -> Vulkan / Metal / D3D12 -> GPU.
+  * navigator.gpu -> requestAdapter() -> requestDevice() and what each object is for.
+  * Read adapter info, optional features and limits.
+  * Configure a canvas context and clear it with a render pass (no shaders yet!).
+  * Understand the per-frame pattern: getCurrentTexture -> encoder -> pass -> finish -> submit.
+
+Run
+  python3 serve.py            (from the course root)  then open
+  http://localhost:8000/code/001-hello-webgpu.html
+  Add ?ex=1 or ?ex=2 to jump to a specific example.
+*/
+// ===========================================================================
+// Common helpers (every weekly file is standalone, so each carries its own copy)
+// ===========================================================================
+const canvas = document.getElementById('gfx');
+const controls = document.getElementById('controls');
+const logEl = document.getElementById('log');
+
+/** Print to the on-page log panel and to the DevTools console. */
+function log(...args) {
+  const s = args.map(a => (typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a))).join(' ');
+  logEl.textContent += s + '\n';
+  console.log(s);
+}
+function fail(msg) {
+  log('ERROR: ' + msg);
+  document.body.dataset.status = 'error';
+}
+
+/**
+ * Step 1 of every WebGPU program:
+ *   navigator.gpu  ->  GPUAdapter (a physical GPU)  ->  GPUDevice (your logical connection)
+ */
+async function initWebGPU({ features = [] } = {}) {
+  if (!navigator.gpu) {
+    throw new Error('navigator.gpu is undefined. This browser/OS does not expose WebGPU, or the page ' +
+      'is not served from a secure context (use http://localhost, not file://). See the guide: "Setup".');
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw new Error('requestAdapter() returned null: no suitable GPU adapter was found.');
+  // Only ask for optional features the adapter really has (asking for a missing one would fail).
+  const requiredFeatures = features.filter(f => adapter.features.has(f));
+  const device = await adapter.requestDevice({ requiredFeatures });
+  device.lost.then(info => log(`Device lost (${info.reason}): ${info.message}`));
+  // Any validation error that is not caught by an error scope ends up here.
+  device.addEventListener('uncapturederror', e => fail('WebGPU: ' + e.error.message));
+  return { adapter, device };
+}
+
+/** Connect a <canvas> to the device. Returns the context and the texture format to render into. */
+function configureCanvas(device, cv = canvas, extra = {}) {
+  const context = cv.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat(); // 'bgra8unorm' or 'rgba8unorm'
+  context.configure({ device, format, alphaMode: 'opaque', ...extra });
+  return { context, format };
+}
+
+/** Create a GPUBuffer and fill it with a TypedArray in one step. */
+function createBufferWithData(device, data, usage, label) {
+  const buffer = device.createBuffer({ label, size: Math.ceil(data.byteLength / 4) * 4, usage: usage | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(buffer, 0, data);
+  return buffer;
+}
+
+/** Copy a GPU buffer into a mappable staging buffer and read it back to the CPU. */
+async function readBuffer(device, src, size = src.size) {
+  const staging = device.createBuffer({ label: 'staging', size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(src, 0, staging, 0, size);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = staging.getMappedRange().slice(0); // copy out before unmap
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+// ---------------- animation loop & UI helpers ----------------
+let stopCurrent = null;
+function animate(frame) {
+  let running = true, id = 0;
+  const t0 = performance.now();
+  const loop = now => {
+    if (!running) return;
+    frame((now - t0) / 1000);
+    id = requestAnimationFrame(loop);
+  };
+  id = requestAnimationFrame(loop);
+  stopCurrent = () => { running = false; cancelAnimationFrame(id); };
+}
+function addSlider(label, min, max, step, value, onInput = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <input type="range" min="${min}" max="${max}" step="${step}" value="${value}"> <output>${value}</output>`;
+  const input = wrap.querySelector('input'), out = wrap.querySelector('output');
+  input.oninput = () => { out.textContent = input.value; onInput(+input.value); };
+  controls.appendChild(wrap);
+  return { get value() { return +input.value; } };
+}
+function addSelect(label, options, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <select>${options.map(o => `<option>${o}</option>`).join('')}</select>`;
+  const sel = wrap.querySelector('select');
+  sel.onchange = () => onChange(sel.value);
+  controls.appendChild(wrap);
+  return { get value() { return sel.value; } };
+}
+function addCheckbox(label, checked, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''}> ${label}`;
+  const cb = wrap.querySelector('input');
+  cb.onchange = () => onChange(cb.checked);
+  controls.appendChild(wrap);
+  return { get value() { return cb.checked; } };
+}
+function addButton(label, onClick) {
+  const b = document.createElement('button');
+  b.textContent = label; b.onclick = onClick;
+  controls.appendChild(b);
+  return b;
+}
+
+/** Builds the example tabs; ?ex=N in the URL selects an example directly. */
+async function startCourse(examples, initOptions) {
+  let gpu;
+  try { gpu = await initWebGPU(initOptions); }
+  catch (e) { fail(e.message); return; }
+  const nav = document.getElementById('examples');
+  const run = async i => {
+    if (stopCurrent) stopCurrent();
+    stopCurrent = null;
+    controls.innerHTML = '';
+    logEl.textContent = '';
+    canvas.style.display = '';
+    canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onwheel = null;
+    nav.querySelectorAll('button').forEach((b, j) => b.classList.toggle('active', i === j));
+    document.getElementById('desc').textContent = examples[i].desc;
+    document.body.dataset.status = 'running';
+    history.replaceState(null, '', '?ex=' + i);
+    try {
+      await examples[i].run(gpu);
+      await gpu.device.queue.onSubmittedWorkDone();
+      if (document.body.dataset.status === 'running') document.body.dataset.status = 'ok';
+    } catch (e) { fail(e.stack || e.message); }
+  };
+  examples.forEach((ex, i) => {
+    const b = document.createElement('button');
+    b.textContent = ex.name; b.onclick = () => run(i);
+    nav.appendChild(b);
+  });
+  const q = new URLSearchParams(location.search).get('ex');
+  await run(q ? Math.min(+q, examples.length - 1) : 0);
+}
+
+
+// ---------------------------------------------------------------------------
+// Example A: inspect the adapter and device
+// ---------------------------------------------------------------------------
+async function exInspect({ adapter, device }) {
+  canvas.style.display = 'none';
+  // adapter.info is the modern API; older browsers had requestAdapterInfo().
+  const info = adapter.info || {};
+  log('== Adapter info ==');
+  log(`vendor: ${info.vendor || '(hidden)'}  architecture: ${info.architecture || '(hidden)'}`);
+  log(`device: ${info.device || '(hidden)'}  description: ${info.description || '(hidden)'}`);
+  log('isFallbackAdapter (software GPU?):', adapter.isFallbackAdapter ?? info.isFallbackAdapter ?? 'unknown');
+  log('Preferred canvas format:', navigator.gpu.getPreferredCanvasFormat());
+  log('WGSL language features:', [...(navigator.gpu.wgslLanguageFeatures || [])].join(', ') || '(none listed)');
+
+  log('\n== Optional features the adapter supports ==');
+  log([...adapter.features].sort().join('\n') || '(none)');
+
+  // Limits: the adapter tells you the maximum; the device gets the *default* unless you ask for more.
+  const keys = ['maxTextureDimension2D', 'maxBindGroups', 'maxBindingsPerBindGroup', 'maxUniformBufferBindingSize',
+    'maxStorageBufferBindingSize', 'maxBufferSize', 'maxVertexBuffers', 'maxVertexAttributes',
+    'maxComputeWorkgroupSizeX', 'maxComputeInvocationsPerWorkgroup', 'maxComputeWorkgroupStorageSize',
+    'maxComputeWorkgroupsPerDimension', 'minUniformBufferOffsetAlignment'];
+  log('\n== Limits (adapter max  vs  device default) ==');
+  for (const k of keys) log(`${k.padEnd(36)} ${String(adapter.limits[k]).padStart(12)}  ${String(device.limits[k]).padStart(12)}`);
+  log('\nTip: request higher limits with adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize } }).');
+}
+
+// ---------------------------------------------------------------------------
+// Example B: clear the canvas to a chosen colour (one frame, no shaders)
+// ---------------------------------------------------------------------------
+async function exClear({ device }) {
+  const { context } = configureCanvas(device);
+  const draw = hex => {
+    const v = parseInt(hex.slice(1), 16);
+    const clearValue = { r: (v >> 16 & 255) / 255, g: (v >> 8 & 255) / 255, b: (v & 255) / 255, a: 1 };
+    // 1) a command encoder records GPU commands
+    const encoder = device.createCommandEncoder({ label: 'clear encoder' });
+    // 2) a render pass writes into "attachments" - here the canvas's current texture
+    const pass = encoder.beginRenderPass({
+      label: 'clear pass',
+      colorAttachments: [{
+        view: context.getCurrentTexture().createView(),
+        clearValue,
+        loadOp: 'clear',   // what to do with the old contents at the start of the pass
+        storeOp: 'store',  // keep the result at the end of the pass
+      }],
+    });
+    pass.end();            // no draw calls: the clear happens because of loadOp
+    // 3) finish -> command buffer, 4) submit to the queue
+    device.queue.submit([encoder.finish()]);
+    log('Cleared to', hex, JSON.stringify(clearValue));
+  };
+  const wrap = document.createElement('label');
+  wrap.innerHTML = 'Clear colour <input type="color" value="#3366cc">';
+  wrap.querySelector('input').oninput = e => draw(e.target.value);
+  controls.appendChild(wrap);
+  draw('#3366cc');
+}
+
+// ---------------------------------------------------------------------------
+// Example C: animated clear colour - the frame loop pattern
+// ---------------------------------------------------------------------------
+async function exAnimated({ device }) {
+  const { context } = configureCanvas(device);
+  let frames = 0, last = performance.now();
+  animate(t => {
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: context.getCurrentTexture().createView(), // a NEW texture every frame
+        clearValue: { r: 0.5 + 0.5 * Math.sin(t), g: 0.5 + 0.5 * Math.sin(t + 2.1), b: 0.5 + 0.5 * Math.sin(t + 4.2), a: 1 },
+        loadOp: 'clear', storeOp: 'store',
+      }],
+    });
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    if (++frames % 60 === 0) {
+      const now = performance.now();
+      logEl.textContent = `frames: ${frames}   ~${(60000 / (now - last)).toFixed(1)} fps (requestAnimationFrame-paced)\n`;
+      last = now;
+    }
+  });
+  log('Animating... each frame records and submits a brand new command buffer.');
+}
+
+startCourse([
+  { name: 'A · Inspect adapter & device', desc: 'Prints what the browser exposes about your GPU: info, optional features and limits.', run: exInspect },
+  { name: 'B · Clear the canvas', desc: 'Configures the canvas and clears it with a render pass. Pick a colour.', run: exClear },
+  { name: 'C · Animated clear', desc: 'The frame loop: a new command buffer every requestAnimationFrame.', run: exAnimated },
+]);
+
+</script>
+</body>
+</html>
