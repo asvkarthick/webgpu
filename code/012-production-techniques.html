@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Week 12 · Production WebGPU: post-processing, MSAA, debugging and performance</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --bg:#0f1117; --fg:#e6e6e6; --mute:#9aa3b2; --acc:#4f8cff; --card:#181b24; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 980px; padding: 16px 20px 40px; background: var(--bg); color: var(--fg);
+       font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+header h1 { margin: 6px 0 4px; font-size: 1.5rem; }
+.back { color: var(--acc); text-decoration: none; font-size: .9rem; }
+.goals { color: var(--mute); margin: 0 0 12px; }
+nav#examples { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+nav button, #controls button { background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+       padding: 6px 12px; cursor: pointer; font: inherit; }
+nav button.active { background: var(--acc); border-color: var(--acc); color: #fff; }
+#desc { margin: 6px 0 8px; }
+#controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 8px; color: var(--mute); }
+#controls input[type=range] { vertical-align: middle; }
+canvas { display: block; width: 100%; max-width: 640px; aspect-ratio: 4 / 3; background: #000; border-radius: 6px; touch-action: none; }
+h3 { margin: 14px 0 4px; font-size: 1rem; color: var(--mute); }
+pre#log { background: var(--card); padding: 10px; border-radius: 6px; min-height: 60px; max-height: 360px; overflow: auto;
+          font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; }
+textarea { width: 100%; height: 260px; background: var(--card); color: var(--fg); border: 1px solid #2c3242; border-radius: 6px;
+           font: 12.5px/1.4 ui-monospace, Menlo, Consolas, monospace; padding: 8px; }
+</style>
+</head>
+<body data-status="loading">
+<header>
+  <a class="back" href="../WebGPU-Course-Guide.html#week12">&larr; Back to the course guide (Week 12)</a>
+  <h1>Week 12 · Production WebGPU: post-processing, MSAA, debugging and performance</h1>
+  <p class="goals">Render to textures and post-process, anti-alias with MSAA, handle and debug errors (error scopes, compilation info, device loss), and measure performance with timestamp queries and render bundles. Then build your capstone.</p>
+</header>
+<nav id="examples"></nav>
+<p id="desc"></p>
+<div id="controls"></div>
+<canvas id="gfx" width="640" height="480"></canvas>
+<h3>Log</h3>
+<pre id="log"></pre>
+<script type="module">
+/*
+WEEK 12 - Production WebGPU
+============================
+Learning goals
+  * Render-to-texture: an offscreen colour target used later as a sampled texture.
+  * Full-screen post-processing passes (colour grading, vignette, chromatic aberration, pixelation).
+  * Multisample anti-aliasing: sampleCount 4 textures, multisample state, resolveTarget.
+  * Error handling: pushErrorScope/popErrorScope, getCompilationInfo, GPUPipelineError, device.lost, labels.
+  * Performance: the 'timestamp-query' feature, render bundles to cut CPU encoding cost.
+
+Run
+  python3 serve.py  ->  http://localhost:8000/code/012-production-techniques.html
+*/
+// ===========================================================================
+// Common helpers (every weekly file is standalone, so each carries its own copy)
+// ===========================================================================
+const canvas = document.getElementById('gfx');
+const controls = document.getElementById('controls');
+const logEl = document.getElementById('log');
+
+/** Print to the on-page log panel and to the DevTools console. */
+function log(...args) {
+  const s = args.map(a => (typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a))).join(' ');
+  logEl.textContent += s + '\n';
+  console.log(s);
+}
+function fail(msg) {
+  log('ERROR: ' + msg);
+  document.body.dataset.status = 'error';
+}
+
+/**
+ * Step 1 of every WebGPU program:
+ *   navigator.gpu  ->  GPUAdapter (a physical GPU)  ->  GPUDevice (your logical connection)
+ */
+async function initWebGPU({ features = [] } = {}) {
+  if (!navigator.gpu) {
+    throw new Error('navigator.gpu is undefined. This browser/OS does not expose WebGPU, or the page ' +
+      'is not served from a secure context (use http://localhost, not file://). See the guide: "Setup".');
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw new Error('requestAdapter() returned null: no suitable GPU adapter was found.');
+  // Only ask for optional features the adapter really has (asking for a missing one would fail).
+  const requiredFeatures = features.filter(f => adapter.features.has(f));
+  const device = await adapter.requestDevice({ requiredFeatures });
+  device.lost.then(info => log(`Device lost (${info.reason}): ${info.message}`));
+  // Any validation error that is not caught by an error scope ends up here.
+  device.addEventListener('uncapturederror', e => fail('WebGPU: ' + e.error.message));
+  return { adapter, device };
+}
+
+/** Connect a <canvas> to the device. Returns the context and the texture format to render into. */
+function configureCanvas(device, cv = canvas, extra = {}) {
+  const context = cv.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat(); // 'bgra8unorm' or 'rgba8unorm'
+  context.configure({ device, format, alphaMode: 'opaque', ...extra });
+  return { context, format };
+}
+
+/** Create a GPUBuffer and fill it with a TypedArray in one step. */
+function createBufferWithData(device, data, usage, label) {
+  const buffer = device.createBuffer({ label, size: Math.ceil(data.byteLength / 4) * 4, usage: usage | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(buffer, 0, data);
+  return buffer;
+}
+
+/** Copy a GPU buffer into a mappable staging buffer and read it back to the CPU. */
+async function readBuffer(device, src, size = src.size) {
+  const staging = device.createBuffer({ label: 'staging', size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(src, 0, staging, 0, size);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = staging.getMappedRange().slice(0); // copy out before unmap
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+// ---------------- animation loop & UI helpers ----------------
+let stopCurrent = null;
+function animate(frame) {
+  let running = true, id = 0;
+  const t0 = performance.now();
+  const loop = now => {
+    if (!running) return;
+    frame((now - t0) / 1000);
+    id = requestAnimationFrame(loop);
+  };
+  id = requestAnimationFrame(loop);
+  stopCurrent = () => { running = false; cancelAnimationFrame(id); };
+}
+function addSlider(label, min, max, step, value, onInput = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <input type="range" min="${min}" max="${max}" step="${step}" value="${value}"> <output>${value}</output>`;
+  const input = wrap.querySelector('input'), out = wrap.querySelector('output');
+  input.oninput = () => { out.textContent = input.value; onInput(+input.value); };
+  controls.appendChild(wrap);
+  return { get value() { return +input.value; } };
+}
+function addSelect(label, options, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `${label} <select>${options.map(o => `<option>${o}</option>`).join('')}</select>`;
+  const sel = wrap.querySelector('select');
+  sel.onchange = () => onChange(sel.value);
+  controls.appendChild(wrap);
+  return { get value() { return sel.value; } };
+}
+function addCheckbox(label, checked, onChange = () => {}) {
+  const wrap = document.createElement('label');
+  wrap.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''}> ${label}`;
+  const cb = wrap.querySelector('input');
+  cb.onchange = () => onChange(cb.checked);
+  controls.appendChild(wrap);
+  return { get value() { return cb.checked; } };
+}
+function addButton(label, onClick) {
+  const b = document.createElement('button');
+  b.textContent = label; b.onclick = onClick;
+  controls.appendChild(b);
+  return b;
+}
+
+/** Builds the example tabs; ?ex=N in the URL selects an example directly. */
+async function startCourse(examples, initOptions) {
+  let gpu;
+  try { gpu = await initWebGPU(initOptions); }
+  catch (e) { fail(e.message); return; }
+  const nav = document.getElementById('examples');
+  const run = async i => {
+    if (stopCurrent) stopCurrent();
+    stopCurrent = null;
+    controls.innerHTML = '';
+    logEl.textContent = '';
+    canvas.style.display = '';
+    canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onwheel = null;
+    nav.querySelectorAll('button').forEach((b, j) => b.classList.toggle('active', i === j));
+    document.getElementById('desc').textContent = examples[i].desc;
+    document.body.dataset.status = 'running';
+    history.replaceState(null, '', '?ex=' + i);
+    try {
+      await examples[i].run(gpu);
+      await gpu.device.queue.onSubmittedWorkDone();
+      if (document.body.dataset.status === 'running') document.body.dataset.status = 'ok';
+    } catch (e) { fail(e.stack || e.message); }
+  };
+  examples.forEach((ex, i) => {
+    const b = document.createElement('button');
+    b.textContent = ex.name; b.onclick = () => run(i);
+    nav.appendChild(b);
+  });
+  const q = new URLSearchParams(location.search).get('ex');
+  await run(q ? Math.min(+q, examples.length - 1) : 0);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tiny column-major 4x4 matrix library (same memory layout WGSL's mat4x4f uses)
+// Element (row r, column c) lives at index c*4 + r.
+// ---------------------------------------------------------------------------
+const mat4 = {
+  identity() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); },
+  multiply(a, b) {                       // returns a * b
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++)
+      for (let r = 0; r < 4; r++) {
+        let s = 0;
+        for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+        o[c * 4 + r] = s;
+      }
+    return o;
+  },
+  // WebGPU clip space: x,y in [-1,1], z in [0,1]  (OpenGL uses z in [-1,1]!)
+  perspective(fovY, aspect, near, far) {
+    const f = 1 / Math.tan(fovY / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,far * nf,-1, 0,0,far * near * nf,0]);
+  },
+  lookAt(eye, target, up) {
+    const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+    const norm = v => { const l = Math.hypot(...v) || 1; return v.map(x => x / l); };
+    const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    const z = norm(sub(eye, target)), x = norm(cross(up, z)), y = cross(z, x);
+    return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+                             -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+  },
+  translation(x, y, z) { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]); },
+  scaling(x, y, z) { return new Float32Array([x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]); },
+  rotationX(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]); },
+  rotationY(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]); },
+  rotationZ(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]); },
+  chain(...ms) { return ms.reduce((acc, m) => mat4.multiply(acc, m)); },
+};
+
+
+const CLEAR = { r: 0.07, g: 0.08, b: 0.11, a: 1 };
+
+// A small reusable 3-D scene: instanced coloured cubes with simple directional lighting.
+const SCENE_WGSL = /* wgsl */`
+struct Cam { viewProj : mat4x4f, time : f32 };
+@group(0) @binding(0) var<uniform> cam : Cam;
+struct VSOut { @builtin(position) pos : vec4f, @location(0) color : vec3f };
+@vertex
+fn vs_main(@location(0) p : vec3f, @location(1) n : vec3f, @builtin(instance_index) ii : u32) -> VSOut {
+  let fi = f32(ii);
+  let a = cam.time * (0.3 + 0.1 * fract(fi * 0.37)) + fi;
+  let ring = 1.0 + floor(fi / 12.0) * 1.2;
+  let ang = fi * 0.5236 + cam.time * 0.2;
+  let c = cos(a); let s = sin(a);
+  let r = vec3f(p.x * c - p.z * s, p.y, p.x * s + p.z * c);      // spin around Y
+  let rn = vec3f(n.x * c - n.z * s, n.y, n.x * s + n.z * c);
+  let world = r * 0.35 + vec3f(cos(ang) * ring, sin(fi + cam.time) * 0.3, sin(ang) * ring);
+  var o : VSOut;
+  o.pos = cam.viewProj * vec4f(world, 1.0);
+  let base = 0.5 + 0.5 * cos(6.283 * (fi / 36.0 + vec3f(0.0, 0.33, 0.67)));
+  o.color = base * (0.2 + 0.8 * max(dot(rn, normalize(vec3f(0.4, 0.8, 0.3))), 0.0));
+  return o;
+}
+@fragment
+fn fs_main(in : VSOut) -> @location(0) vec4f { return vec4f(in.color, 1.0); }`;
+
+function cubeWithNormals() {
+  const v = [];
+  const faces = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+  for (const n of faces) {
+    const u = n[1] !== 0 ? [1, 0, 0] : [0, 1, 0];
+    const w = [n[1]*u[2]-n[2]*u[1], n[2]*u[0]-n[0]*u[2], n[0]*u[1]-n[1]*u[0]];   // w = n x u
+    const corner = (a, b) => [0, 1, 2].map(i => n[i] + a * u[i] + b * w[i]);
+    const q = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
+    for (const k of [0, 1, 2, 0, 2, 3]) v.push(...q[k], ...n);
+  }
+  return new Float32Array(v);
+}
+const MESH_LAYOUT = [{ arrayStride: 24, attributes: [
+  { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }] }];
+
+function makeScene(device, format, sampleCount = 1) {
+  const module = device.createShaderModule({ code: SCENE_WGSL });
+  const pipeline = device.createRenderPipeline({ label: `scene x${sampleCount}`, layout: 'auto',
+    vertex: { module, entryPoint: 'vs_main', buffers: MESH_LAYOUT },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format }] },
+    primitive: { cullMode: 'none' },        // our generated cube winding is mixed: skip culling
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    multisample: { count: sampleCount } });
+  const vbuf = createBufferWithData(device, cubeWithNormals(), GPUBufferUsage.VERTEX, 'cube');
+  const ubuf = device.createBuffer({ label: 'camera', size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+  return {
+    update(t, aspect) {
+      const vp = mat4.multiply(mat4.perspective(Math.PI / 4, aspect, 0.1, 50), mat4.lookAt([0, 3.2, 6.5], [0, 0, 0], [0, 1, 0]));
+      device.queue.writeBuffer(ubuf, 0, vp); device.queue.writeBuffer(ubuf, 64, new Float32Array([t]));
+    },
+    draw(pass, instances = 36) { pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.setVertexBuffer(0, vbuf); pass.draw(36, instances); },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Example A: render to a texture, then post-process it in a full-screen pass
+// ---------------------------------------------------------------------------
+const POST_WGSL = /* wgsl */`
+struct Post { mode : u32, time : f32, strength : f32, _p : f32 };
+@group(0) @binding(0) var scene : texture_2d<f32>;
+@group(0) @binding(1) var samp : sampler;
+@group(0) @binding(2) var<uniform> post : Post;
+struct VSOut { @builtin(position) pos : vec4f, @location(0) uv : vec2f };
+@vertex
+fn vs_main(@builtin(vertex_index) vi : u32) -> VSOut {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var o : VSOut;
+  o.pos = vec4f(p[vi], 0.0, 1.0);
+  o.uv = vec2f(p[vi].x * 0.5 + 0.5, 0.5 - p[vi].y * 0.5);
+  return o;
+}
+@fragment
+fn fs_main(in : VSOut) -> @location(0) vec4f {
+  var uv = in.uv;
+  let k = post.strength;
+  if (post.mode == 4u) {                                       // pixelate: snap UVs to a coarse grid
+    let cells = mix(320.0, 40.0, k);
+    uv = (floor(uv * cells) + 0.5) / cells;
+  }
+  var c = textureSample(scene, samp, uv).rgb;                  // sample in uniform control flow
+  let dir = (in.uv - 0.5) * 0.02 * k;
+  let r = textureSample(scene, samp, in.uv + dir).r;
+  let b = textureSample(scene, samp, in.uv - dir).b;
+  switch post.mode {
+    case 1u: { c = vec3f(dot(c, vec3f(0.299, 0.587, 0.114))) * vec3f(1.0, 0.95, 0.85); }   // sepia-ish gray
+    case 2u: { c = vec3f(r, c.g, b); }                                                     // chromatic aberration
+    case 3u: {                                                                             // vignette + scanlines
+      let d = distance(in.uv, vec2f(0.5));
+      c *= smoothstep(0.85, 0.3, d * (0.6 + k));
+      c *= 0.85 + 0.15 * sin(in.pos.y * 3.1416);
+    }
+    default: { }
+  }
+  return vec4f(c, 1.0);
+}`;
+
+async function exPostProcess({ device }) {
+  const { context, format } = configureCanvas(device);
+  const scene = makeScene(device, 'rgba8unorm');
+  // The offscreen target: RENDER_ATTACHMENT to draw into it, TEXTURE_BINDING to sample it afterwards.
+  const color = device.createTexture({ label: 'scene color', size: [canvas.width, canvas.height], format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  const depth = device.createTexture({ size: [canvas.width, canvas.height], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const module = device.createShaderModule({ code: POST_WGSL });
+  const post = device.createRenderPipeline({ label: 'post', layout: 'auto', vertex: { module, entryPoint: 'vs_main' },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format }] } });
+  const pbuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const group = device.createBindGroup({ layout: post.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: color.createView() }, { binding: 1, resource: device.createSampler({ magFilter: 'linear', minFilter: 'linear' }) },
+    { binding: 2, resource: { buffer: pbuf } }] });
+  const effects = ['none', 'grayscale', 'chromatic aberration', 'vignette + scanlines', 'pixelate'];
+  const effect = addSelect('Effect', effects);
+  document.querySelector('#controls select').value = 'chromatic aberration';
+  const strength = addSlider('Strength', 0, 1, 0.01, 0.6);
+  animate(t => {
+    scene.update(t, canvas.width / canvas.height);
+    const pb = new ArrayBuffer(16);
+    new Uint32Array(pb)[0] = effects.indexOf(effect.value);
+    new Float32Array(pb).set([t, strength.value], 1);
+    device.queue.writeBuffer(pbuf, 0, pb);
+    const enc = device.createCommandEncoder();
+    const p1 = enc.beginRenderPass({                         // pass 1: scene -> offscreen texture
+      colorAttachments: [{ view: color.createView(), clearValue: CLEAR, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
+    scene.draw(p1);
+    p1.end();
+    const p2 = enc.beginRenderPass({                         // pass 2: texture -> canvas, with an effect
+      colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    p2.setPipeline(post); p2.setBindGroup(0, group); p2.draw(3);
+    p2.end();
+    device.queue.submit([enc.finish()]);
+  });
+  log('Pass 1 renders the 3-D scene into an rgba8unorm texture; pass 2 samples it in a full-screen triangle.');
+  log('depthStoreOp "discard": nobody needs the depth after pass 1, so the GPU may skip writing it to memory.');
+}
+
+// ---------------------------------------------------------------------------
+// Example B: MSAA - 1 sample vs 4 samples, with a magnifier
+// ---------------------------------------------------------------------------
+const ZOOM_WGSL = /* wgsl */`
+struct Z { zoom : f32, side : f32, _p : vec2f };
+@group(0) @binding(0) var img : texture_2d<f32>;
+@group(0) @binding(1) var samp : sampler;
+@group(0) @binding(2) var<uniform> z : Z;
+struct VSOut { @builtin(position) pos : vec4f, @location(0) uv : vec2f };
+@vertex
+fn vs_main(@builtin(vertex_index) vi : u32) -> VSOut {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var o : VSOut;
+  o.pos = vec4f(p[vi], 0.0, 1.0);
+  // each half of the canvas shows the centre of its image, magnified
+  let uv = vec2f(p[vi].x * 0.5 + 0.5, 0.5 - p[vi].y * 0.5);
+  o.uv = (uv - 0.5) / z.zoom * vec2f(0.5, 1.0) + vec2f(0.5, 0.5);
+  return o;
+}
+@fragment
+fn fs_main(in : VSOut) -> @location(0) vec4f { return textureSample(img, samp, in.uv); }`;
+
+async function exMSAA({ device }) {
+  const { context, format } = configureCanvas(device);
+  const W = canvas.width, H = canvas.height;
+  const sceneTex = s => device.createTexture({ size: [W, H], format: 'rgba8unorm', sampleCount: s,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | (s === 1 ? GPUTextureUsage.TEXTURE_BINDING : 0) });
+  const depthTex = s => device.createTexture({ size: [W, H], format: 'depth24plus', sampleCount: s, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const scene1 = makeScene(device, 'rgba8unorm', 1), scene4 = makeScene(device, 'rgba8unorm', 4);
+  const aliased = sceneTex(1), msaa = sceneTex(4), resolved = sceneTex(1);
+  const d1 = depthTex(1), d4 = depthTex(4);
+  const module = device.createShaderModule({ code: ZOOM_WGSL });
+  const zoomPipe = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs_main' },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format }] } });
+  const zbuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const nearest = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
+  const groups = [aliased, resolved].map(t => device.createBindGroup({ layout: zoomPipe.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: t.createView() }, { binding: 1, resource: nearest }, { binding: 2, resource: { buffer: zbuf } }] }));
+  const zoom = addSlider('Magnify', 1, 8, 0.5, 3);
+  const spin = addCheckbox('Animate', true);
+  let time = 0, prev = 0;
+  animate(t => {
+    if (spin.value) time += t - prev;
+    prev = t;
+    scene1.update(time, W / H); scene4.update(time, W / H);
+    device.queue.writeBuffer(zbuf, 0, new Float32Array([zoom.value, 0, 0, 0]));
+    const enc = device.createCommandEncoder();
+    const a = enc.beginRenderPass({ colorAttachments: [{ view: aliased.createView(), clearValue: CLEAR, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: d1.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
+    scene1.draw(a); a.end();
+    const m = enc.beginRenderPass({ colorAttachments: [{
+        view: msaa.createView(),            // 4 samples per pixel
+        resolveTarget: resolved.createView(), // averaged into a normal texture at the end of the pass
+        clearValue: CLEAR, loadOp: 'clear', storeOp: 'discard' }],     // the 4x data itself is not needed later
+      depthStencilAttachment: { view: d4.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
+    scene4.draw(m); m.end();
+    const out = enc.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(),
+      clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }] });
+    out.setPipeline(zoomPipe);
+    groups.forEach((g, i) => { out.setViewport(i * W / 2 + 2, 0, W / 2 - 4, H, 0, 1); out.setBindGroup(0, g); out.draw(3); });
+    out.end();
+    device.queue.submit([enc.finish()]);
+  });
+  log('Left: sampleCount 1 (jagged edges).  Right: sampleCount 4 resolved (smooth edges). Both magnified with nearest filtering.');
+  log('MSAA needs: a multisampled colour (and depth) texture, pipeline.multisample.count = 4, and a resolveTarget.');
+}
+
+// ---------------------------------------------------------------------------
+// Example C: error handling & debugging toolkit
+// ---------------------------------------------------------------------------
+async function exErrors({ device }) {
+  canvas.style.display = 'none';
+  // 1) Validation errors are reported asynchronously. Error scopes catch them.
+  device.pushErrorScope('validation');
+  device.createBuffer({ label: 'bad-buffer', size: 64, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.STORAGE });   // illegal combo
+  const e1 = await device.popErrorScope();
+  log('1) Invalid buffer usage caught by an error scope:\n   ' + (e1 ? e1.message.split('\n')[0] : 'no error?!'));
+
+  // 2) Labels show up in error messages -> label everything!
+  device.pushErrorScope('validation');
+  const small = device.createBuffer({ label: 'my-tiny-uniforms', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(small, 0, new Float32Array(16));   // 64 bytes into a 16-byte buffer
+  const e2 = await device.popErrorScope();
+  log('\n2) Labels appear in messages:\n   ' + (e2 ? e2.message.split('\n').slice(0, 2).join(' / ') : 'no error?!'));
+
+  // 3) Shader compilation diagnostics, with line and column numbers.
+  device.pushErrorScope('validation');
+  const bad = device.createShaderModule({ label: 'broken shader', code: `@fragment fn fs() -> @location(0) vec4f {\n  let x : f32 = 1;\n  return vec4f(x, y, 0.0, 1.0);\n}` });
+  const info = await bad.getCompilationInfo();
+  await device.popErrorScope();
+  log('\n3) getCompilationInfo():');
+  for (const m of info.messages) log(`   ${m.type} at line ${m.lineNum}:${m.linePos}: ${m.message.split('\n')[0]}`);
+
+  // 4) Async pipeline creation rejects with a GPUPipelineError instead of an invalid object.
+  try {
+    await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: bad, entryPoint: 'nope' },
+      fragment: { module: bad, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] } });
+  } catch (e) {
+    log(`\n4) createRenderPipelineAsync rejected: ${e.name} (reason: ${e.reason ?? 'n/a'})\n   ${e.message.split('\n')[0]}`);
+  }
+
+  // 5) Out-of-memory scope: asking for more than the device allows is a validation error, not OOM.
+  device.pushErrorScope('out-of-memory');
+  device.pushErrorScope('validation');
+  device.createBuffer({ size: device.limits.maxBufferSize + 4, usage: GPUBufferUsage.STORAGE });
+  const v5 = await device.popErrorScope(), o5 = await device.popErrorScope();
+  log(`\n5) Buffer larger than maxBufferSize -> validation: ${!!v5}, out-of-memory: ${!!o5}`);
+
+  // 6) Device loss. A separate device so this page keeps working.
+  const adapter2 = await navigator.gpu.requestAdapter();
+  const dev2 = await adapter2.requestDevice({ label: 'throwaway device' });
+  const lostInfo = dev2.lost;
+  dev2.destroy();
+  const li = await lostInfo;
+  log(`\n6) device.lost resolved: reason="${li.reason}" message="${li.message}"`);
+  log('   Real apps listen to device.lost and re-create the device + all resources (GPU reset, driver update...).');
+
+  log('\nOther tools: browser DevTools console (uncaptured errors), chrome://gpu, WebGPU Inspector extension,');
+  log('pushDebugGroup/insertDebugMarker on encoders (visible in native GPU debuggers such as PIX/RenderDoc/Xcode).');
+}
+
+// ---------------------------------------------------------------------------
+// Example D: performance - timestamp queries and render bundles
+// ---------------------------------------------------------------------------
+const MANY_WGSL = /* wgsl */`
+struct Obj { offset : vec2f, scale : f32, hue : f32 };
+@group(0) @binding(0) var<uniform> obj : Obj;
+@vertex
+fn vs_main(@builtin(vertex_index) vi : u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(0, 1), vec2f(-0.87, -0.5), vec2f(0.87, -0.5));
+  return vec4f(p[vi] * obj.scale + obj.offset, 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4f { return vec4f(0.5 + 0.5 * cos(6.283 * (obj.hue + vec3f(0.0, 0.33, 0.67))), 1.0); }`;
+
+async function exPerformance({ device }) {
+  const { context, format } = configureCanvas(device);
+  const hasTS = device.features.has('timestamp-query');
+  const N = 3000, ALIGN = device.limits.minUniformBufferOffsetAlignment;
+  const module = device.createShaderModule({ code: MANY_WGSL });
+  const bgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+    buffer: { type: 'uniform', hasDynamicOffset: true } }] });
+  const pipeline = device.createRenderPipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    vertex: { module, entryPoint: 'vs_main' }, fragment: { module, entryPoint: 'fs_main', targets: [{ format }] } });
+  const ubuf = device.createBuffer({ size: N * ALIGN, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const data = new Float32Array(N * ALIGN / 4);
+  for (let i = 0; i < N; i++) data.set([Math.random() * 2 - 1, Math.random() * 2 - 1, 0.01 + Math.random() * 0.02, i / N], i * ALIGN / 4);
+  device.queue.writeBuffer(ubuf, 0, data);
+  const group = device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: ubuf, size: 16 } }] });
+
+  const encodeDraws = enc => {             // works for GPURenderPassEncoder AND GPURenderBundleEncoder
+    enc.setPipeline(pipeline);
+    for (let i = 0; i < N; i++) { enc.setBindGroup(0, group, [i * ALIGN]); enc.draw(3); }
+  };
+  // Record the N draws ONCE into a bundle; replay it each frame with executeBundles.
+  const bundleEncoder = device.createRenderBundleEncoder({ colorFormats: [format] });
+  encodeDraws(bundleEncoder);
+  const bundle = bundleEncoder.finish();
+
+  let querySet, resolveBuf, readBuf, gpuMs = null, readPending = false;
+  if (hasTS) {
+    querySet = device.createQuerySet({ type: 'timestamp', count: 2 });
+    resolveBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    readBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  }
+  const useBundle = addCheckbox('Use render bundle', false);
+  const cpuTimes = [];
+  animate(() => {
+    const t0 = performance.now();
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{ view: context.getCurrentTexture().createView(), clearValue: CLEAR, loadOp: 'clear', storeOp: 'store' }],
+      ...(hasTS ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {}) });
+    if (useBundle.value) pass.executeBundles([bundle]); else encodeDraws(pass);
+    pass.end();
+    if (hasTS) {
+      enc.resolveQuerySet(querySet, 0, 2, resolveBuf, 0);
+      if (!readPending) enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, 16);
+    }
+    device.queue.submit([enc.finish()]);
+    cpuTimes.push(performance.now() - t0);
+    if (hasTS && !readPending) {
+      readPending = true;
+      readBuf.mapAsync(GPUMapMode.READ).then(() => {
+        const ts = new BigInt64Array(readBuf.getMappedRange());
+        gpuMs = Number(ts[1] - ts[0]) / 1e6;     // nanoseconds -> ms
+        readBuf.unmap(); readPending = false;
+      });
+    }
+    if (cpuTimes.length >= 30) {
+      const avg = cpuTimes.reduce((a, b) => a + b) / cpuTimes.length;
+      cpuTimes.length = 0;
+      logEl.textContent = `${N} draw calls per frame, ${useBundle.value ? 'replayed from a render bundle' : 'encoded one by one'}\n` +
+        `CPU time to encode + submit: ${avg.toFixed(3)} ms (avg of 30 frames)\n` +
+        (hasTS ? `GPU time of the render pass (timestamp-query): ${gpuMs?.toFixed(3) ?? '...'} ms\n`
+               : `GPU timestamps unavailable: this adapter/browser does not expose the 'timestamp-query' feature.\n`) +
+        'Toggle the checkbox and compare the CPU time.\n';
+    }
+  });
+  log('Measuring...');
+}
+
+startCourse([
+  { name: 'A · Post-processing', desc: 'Render the scene into a texture, then apply a full-screen effect.', run: exPostProcess },
+  { name: 'B · MSAA', desc: 'Anti-aliasing with 4x multisampling; magnified side by side with no MSAA.', run: exMSAA },
+  { name: 'C · Errors & debugging', desc: 'Error scopes, labels, compilation info, pipeline errors and device loss.', run: exErrors },
+  { name: 'D · Performance', desc: 'Timestamp queries and render bundles: measure GPU time and CPU encoding cost.', run: exPerformance },
+], { features: ['timestamp-query'] });
+
+</script>
+</body>
+</html>
